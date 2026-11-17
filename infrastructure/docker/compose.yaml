@@ -1,0 +1,142 @@
+# Local development infrastructure for Enterprise Asset Management.
+#
+# LOCAL DEVELOPMENT ONLY. Not a production deployment:
+#   - SQL Server uses the "sa" login and a self-signed TLS certificate.
+#   - Ports are bound to 127.0.0.1 so nothing is reachable from other machines.
+#
+# Usage (from this directory, after creating .env from .env.example):
+#   docker compose up -d
+#   docker compose ps
+#   docker compose down          # keeps the data volume
+#
+# See docs/database/local-sqlserver.md for the full guide.
+
+name: eam
+
+x-sqlserver-image: &sqlserver-image mcr.microsoft.com/mssql/server:2022-CU28-ubuntu-22.04
+
+services:
+  sqlserver:
+    image: *sqlserver-image
+    container_name: eam-sqlserver
+    hostname: eam-sqlserver
+    # The image runs as the non-root "mssql" user (uid 10001).
+    # All Linux capabilities are dropped except NET_BIND_SERVICE: the sqlservr binary carries
+    # the file capability cap_net_bind_service=ep and the kernel refuses to execute it (EPERM)
+    # if that capability is unavailable. For the same reason no-new-privileges cannot be set
+    # here, because it blocks file capabilities. Verified against this image tag.
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    environment:
+      ACCEPT_EULA: ${ACCEPT_EULA:?Set ACCEPT_EULA=Y in infrastructure/docker/.env to accept the SQL Server EULA}
+      MSSQL_PID: Developer
+      MSSQL_SA_PASSWORD: ${MSSQL_SA_PASSWORD:?Set MSSQL_SA_PASSWORD in infrastructure/docker/.env}
+      # Keep SQL Server below the container limit so the OOM killer never ends it.
+      MSSQL_MEMORY_LIMIT_MB: 2560
+    ports:
+      # Loopback only: SQL Server is never exposed on the LAN.
+      - "127.0.0.1:${MSSQL_HOST_PORT:-1433}:1433"
+    volumes:
+      - sqlserver-data:/var/opt/mssql
+    mem_limit: 3g
+    restart: unless-stopped
+    healthcheck:
+      # SQLCMDPASSWORD keeps the password out of the process argument list.
+      # -C trusts the container's self-signed certificate (tools18 encrypts by default).
+      test:
+        - CMD-SHELL
+        - SQLCMDPASSWORD="$${MSSQL_SA_PASSWORD}" /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -C -b -l 5 -Q "SELECT 1" -o /dev/null
+      interval: 10s
+      timeout: 10s
+      retries: 10
+      start_period: 60s
+      start_interval: 3s
+
+  # One-shot task, run once SQL Server is healthy:
+  #   1. creates the empty EamDb database if it does not exist;
+  #   2. sets its recovery model to SIMPLE. Local development only: no transaction log
+  #      backups are configured, so FULL recovery would only let the log grow without bound.
+  # Idempotent. Touches only EamDb. Creates no schemas or tables; EF Core migrations own those.
+  #
+  # Startup race: the health check only proves "master" answers. Right after a restart,
+  # ALTER DATABASE [EamDb] can fail for a few seconds while sys.databases already reports it
+  # ONLINE. Observed signature (10 recreate cycles): the server sends Msg 5011 (state 7) then
+  # Msg 5069; TRY/CATCH sees ERROR_NUMBER() = 5069. 5069 is a generic "ALTER DATABASE failed"
+  # wrapper (a permission failure also surfaces as 5069), so it is retried only when:
+  #   - pre-checks passed: EamDb exists and the login has ALTER ANY DATABASE;
+  #   - EamDb is in a state seen during the race: ONLINE (observed every time) or RECOVERING
+  #     (observed once). Any other state is re-thrown rather than waited on.
+  # Every other error number is re-thrown at once.
+  #
+  # Time bounds: SET LOCK_TIMEOUT 5000 per statement; 60 s retry deadline (wall clock);
+  # sqlcmd login timeout 30 s (-l) and query timeout 90 s (-t). sqlcmd exits 0 after a query
+  # timeout, so the wrapper also requires the EAM_INIT_OK marker printed by the last statement.
+  sqlserver-init:
+    image: *sqlserver-image
+    container_name: eam-sqlserver-init
+    # sqlcmd needs no capabilities and no privilege escalation.
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      sqlserver:
+        condition: service_healthy
+    environment:
+      SQLCMDPASSWORD: ${MSSQL_SA_PASSWORD:?Set MSSQL_SA_PASSWORD in infrastructure/docker/.env}
+      EAM_INIT_SQL: |
+        SET NOCOUNT ON;
+        SET LOCK_TIMEOUT 5000;
+
+        IF DB_ID(N'EamDb') IS NULL CREATE DATABASE [EamDb];
+        IF DB_ID(N'EamDb') IS NULL
+          THROW 50001, N'EamDb does not exist after CREATE DATABASE.', 1;
+        IF HAS_PERMS_BY_NAME(NULL, NULL, N'ALTER ANY DATABASE') <> 1
+          THROW 50002, N'The login lacks the ALTER ANY DATABASE permission.', 1;
+
+        DECLARE @deadline datetime2 = DATEADD(SECOND, 60, SYSUTCDATETIME());
+        DECLARE @retries int = 0;
+        WHILE 1 = 1
+        BEGIN
+          BEGIN TRY
+            EXEC (N'ALTER DATABASE [EamDb] SET RECOVERY SIMPLE;');
+            BREAK;
+          END TRY
+          BEGIN CATCH
+            DECLARE @state nvarchar(60) = (SELECT state_desc FROM sys.databases WHERE name = N'EamDb');
+            IF ERROR_NUMBER() <> 5069
+              OR ISNULL(@state, N'') NOT IN (N'ONLINE', N'RECOVERING')
+              OR SYSUTCDATETIME() >= @deadline
+              THROW;
+            SET @retries += 1;
+            PRINT CONCAT(N'Retry ', @retries, N': error ', ERROR_NUMBER(), N' (', ERROR_MESSAGE(), N')');
+            WAITFOR DELAY '00:00:01';
+          END CATCH
+        END;
+
+        IF NOT EXISTS (SELECT 1 FROM sys.databases WHERE name = N'EamDb' AND recovery_model_desc = N'SIMPLE')
+          THROW 50003, N'EamDb recovery model is not SIMPLE after ALTER DATABASE.', 1;
+        PRINT CONCAT(N'EAM_INIT_OK EamDb ready: recovery model SIMPLE (retries: ', @retries, N')');
+    entrypoint:
+      - /bin/bash
+      - -c
+    command:
+      - |
+        out=$$(/opt/mssql-tools18/bin/sqlcmd -S sqlserver -U sa -C -b -l 30 -t 90 -Q "$$EAM_INIT_SQL" 2>&1)
+        rc=$$?
+        printf '%s\n' "$$out"
+        if [ "$$rc" -ne 0 ]; then
+          echo "eam-sqlserver-init: FAILED (sqlcmd exit code $$rc)" >&2
+          exit "$$rc"
+        fi
+        if ! printf '%s\n' "$$out" | grep -q '^EAM_INIT_OK '; then
+          echo "eam-sqlserver-init: FAILED (no EAM_INIT_OK marker: query timeout or incomplete batch)" >&2
+          exit 1
+        fi
+    restart: "no"
+
+volumes:
+  sqlserver-data:
+    name: eam-sqlserver-data
