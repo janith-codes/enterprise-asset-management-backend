@@ -133,6 +133,7 @@ So module `Infrastructure` projects take a single package, `Microsoft.Extensions
 | Errors | RFC 9457 ProblemDetails with `IExceptionHandler` |
 | Logging | Built-in ASP.NET Core HTTP logging |
 | Testing | xUnit v3 on Microsoft.Testing.Platform, `WebApplicationFactory` |
+| Local database | SQL Server 2022 Developer Edition in Docker (not yet used by the API) |
 | Build | `.slnx` solution, `Directory.Build.props`, Central Package Management |
 
 ## Quick start
@@ -163,6 +164,19 @@ dotnet test --solution EnterpriseAssetManagement.slnx
 > Tests run on Microsoft.Testing.Platform, opted in through the `test.runner` setting in `global.json`. Use `dotnet test --solution …` rather than passing the solution path positionally.
 
 `src/Bootstrapper/Eam.Api/Eam.Api.http` holds ready-made requests for the endpoints below, runnable from Rider, Visual Studio or the VS Code REST Client.
+
+### Local SQL Server
+
+A SQL Server 2022 Developer Edition container with an empty `EamDb` database, bound to `127.0.0.1:1433`. The API does not connect to it yet.
+
+```powershell
+cd infrastructure/docker
+Copy-Item .env.example .env   # then set ACCEPT_EULA=Y and a strong MSSQL_SA_PASSWORD
+docker compose up -d
+```
+
+> [!NOTE]
+> Requires Docker Desktop. Setup, connection strings, troubleshooting and password rotation are in [docs/database/local-sqlserver.md](docs/database/local-sqlserver.md).
 
 ## Configuration
 
@@ -206,6 +220,10 @@ src/
 tests/
 └── IntegrationTests/
     └── Eam.IntegrationTests/     In-memory API host tests
+infrastructure/
+└── docker/                       Local development containers (compose.yaml, .env.example)
+docs/
+└── database/                     Local SQL Server guide
 ```
 
 <details>
@@ -300,11 +318,11 @@ Every error response, including a 404 for an unknown route, is `application/prob
 ## Known limitations
 
 - **No business functionality yet.** The four modules are registered and have route groups, but contain no endpoints, domain model or use cases.
-- **No persistence.** There is no database, `DbContext` or migration; SQL Server with Entity Framework Core is the intended store.
+- **No persistence in the API.** A local SQL Server container with an empty `EamDb` exists, but there is no `DbContext`, migration, schema or connection string in the application yet.
 - **No authentication or authorization.** Every route is anonymous, which is acceptable only because no route exposes data.
 - **No caching, messaging or background processing.** Redis, RabbitMQ with a transactional outbox, and scheduled jobs are planned but absent.
 - **Liveness only.** There is no readiness check, because there are no dependencies to check.
-- **No containerization.** There is no Dockerfile or Compose setup. When one is added, `AllowedHosts` and forwarded headers must be configured for the proxy and probe hostnames.
+- **The API itself is not containerized.** Docker Compose currently runs only local SQL Server. When the API gets a Dockerfile, `AllowedHosts` and forwarded headers must be configured for the proxy and probe hostnames.
 - **Architecture rules are enforced by project references only.** References are transitive, so the host can still *see* Domain types through Infrastructure. Architecture tests to close that gap are not written yet.
 
 ---
